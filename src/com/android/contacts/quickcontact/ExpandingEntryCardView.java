@@ -15,18 +15,25 @@
  */
 package com.android.contacts.quickcontact;
 
+import android.app.AlertDialog;
 import android.animation.Animator;
 import android.animation.Animator.AnimatorListener;
 import android.animation.AnimatorSet;
 import android.animation.ObjectAnimator;
 import android.app.Activity;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.res.Resources;
+import android.content.SharedPreferences;
 import android.graphics.ColorFilter;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
+import android.provider.Settings;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Message;
 import android.support.v7.widget.CardView;
 import android.text.Spannable;
 import android.text.TextUtils;
@@ -45,14 +52,24 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
+import android.widget.CompoundButton.OnCheckedChangeListener;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.LinearLayout.LayoutParams;
 import android.widget.RelativeLayout;
+import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.android.contacts.R;
+import com.android.contacts.common.CallUtil;
+import com.android.contacts.common.GeoUtil;
+import com.android.contacts.common.MoreContactUtils;
 import com.android.contacts.common.dialog.CallSubjectDialog;
+import com.android.contacts.detail.ContactDisplayUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -69,6 +86,20 @@ public class ExpandingEntryCardView extends CardView {
 
     public static final int DURATION_EXPAND_ANIMATION_CHANGE_BOUNDS = 300;
     public static final int DURATION_COLLAPSE_ANIMATION_CHANGE_BOUNDS = 300;
+    public static final int PRESENCE_AVAILABILITY_FETCH = 0;
+
+    private static final String SHARE_FILE_NMAE = "video_callling_reminder";
+    private boolean isSupportVideoCall = false;
+    private boolean isEnable = false;
+    private Switch mVideoCalling;
+    private Context mContext;
+    private int mDefaultEnable;
+    private int mEnable;
+    private VideoCallingCallback mVideoCallingCallback = null;
+    private String mContactName;
+    private Handler mHandler;
+    private boolean mEnablePresence = false;
+    private boolean mHaveFetched = false;
 
     private static final Property<View, Integer> VIEW_LAYOUT_HEIGHT_PROPERTY =
             new Property<View, Integer>(Integer.class, "height") {
@@ -242,6 +273,7 @@ public class ExpandingEntryCardView extends CardView {
     }
 
     private View mExpandCollapseButton;
+    private View mExpandSwitchVideoCall;
     private TextView mExpandCollapseTextView;
     private TextView mTitleTextView;
     private CharSequence mExpandButtonText;
@@ -293,18 +325,49 @@ public class ExpandingEntryCardView extends CardView {
         }
     };
 
+    private final OnCheckedChangeListener mSwitchVideoCalling = new OnCheckedChangeListener() {
+
+        @Override
+        public void onCheckedChanged(CompoundButton buttonView,
+                boolean isChecked) {
+            CallUtil.createVideoCallingDialog(isChecked, mContext);
+            CallUtil.saveVideoCallConfig(mContext,isChecked);
+            if (mVideoCallingCallback != null)
+                mVideoCallingCallback.updateContact();
+        }
+    };
+
+    public interface VideoCallingCallback {
+        public void updateContact();
+    }
+
     public ExpandingEntryCardView(Context context) {
         this(context, null);
+        mContext = context;
     }
 
     public ExpandingEntryCardView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        mContext = context;
         LayoutInflater inflater = LayoutInflater.from(context);
         View expandingEntryCardView = inflater.inflate(R.layout.expanding_entry_card_view, this);
         mEntriesViewGroup = (LinearLayout)
                 expandingEntryCardView.findViewById(R.id.content_area_linear_layout);
         mTitleTextView = (TextView) expandingEntryCardView.findViewById(R.id.title);
         mContainer = (LinearLayout) expandingEntryCardView.findViewById(R.id.container);
+
+        mEnablePresence = getResources().getBoolean(R.bool.config_presence_enabled);
+        Log.d(TAG, "ExpandingEntryCardView mEnablePresence = " + mEnablePresence);
+        if (mEnablePresence) {
+            mVideoCalling = (Switch) expandingEntryCardView
+                    .findViewById(R.id.switch_video_call);
+            mVideoCalling.setVisibility(View.VISIBLE);
+            mDefaultEnable = Settings.System.getInt(mContext.getContentResolver(),
+                    CallUtil.CONFIG_VIDEO_CALLING,CallUtil.DISABLE_VIDEO_CALLING);
+            mEnable = mDefaultEnable;
+            mVideoCalling.setChecked(mDefaultEnable == CallUtil.ENABLE_VIDEO_CALLING);
+            mVideoCalling.setOnCheckedChangeListener(mSwitchVideoCalling);
+        }
 
         mExpandCollapseButton = inflater.inflate(
                 R.layout.quickcontact_expanding_entry_card_button, this, false);
@@ -345,6 +408,9 @@ public class ExpandingEntryCardView extends CardView {
         mNumEntries = 0;
         mAllEntriesInflated = false;
         mShowFirstEntryTypeTwice = showFirstEntryTypeTwice;
+        if (isSupportVideoCall) {
+            mVideoCalling.setVisibility(View.VISIBLE);
+        }
         for (List<Entry> entryList : mEntries) {
             mNumEntries += entryList.size();
             mEntryViews.add(new ArrayList<View>());
@@ -400,6 +466,10 @@ public class ExpandingEntryCardView extends CardView {
     @Override
     public void setOnCreateContextMenuListener (OnCreateContextMenuListener listener) {
         mOnCreateContextMenuListener = listener;
+    }
+
+    public void setCallBack(VideoCallingCallback callback){
+        mVideoCallingCallback = callback;
     }
 
     private List<View> calculateEntriesToRemoveDuringCollapse() {
@@ -549,10 +619,30 @@ public class ExpandingEntryCardView extends CardView {
         }
     }
 
+    public void disPlayVideoCallSwitch(boolean isSupportVideocall) {
+        this.isSupportVideoCall = isSupportVideocall;
+    }
+
     /**
      * Inflates the initial entries to be shown.
      */
     private void inflateInitialEntries(LayoutInflater layoutInflater) {
+
+        if (mEnablePresence) {
+            mHandler = new Handler(){
+
+                @Override
+                public void handleMessage(Message msg) {
+                    switch (msg.what) {
+                        case PRESENCE_AVAILABILITY_FETCH:
+                            if (mVideoCallingCallback != null )
+                                mVideoCallingCallback.updateContact();
+                            Log.d(TAG, "AvailabilityFetch result updateContact");
+                            break;
+                    }
+                }
+            };
+        }
         // If the number of collapsed entries equals total entries, inflate all
         if (mCollapsedEntriesCount == mNumEntries) {
             inflateAllEntries(layoutInflater);
@@ -623,6 +713,14 @@ public class ExpandingEntryCardView extends CardView {
         mThemeColor = color;
         mThemeColorFilter = colorFilter;
         applyColor();
+    }
+
+    public void setEntryContactName(String name){
+        mContactName = name;
+    }
+
+    public String getEntryContactName(){
+        return mContactName;
     }
 
     public void setEntryHeaderColor(int color) {
@@ -699,9 +797,13 @@ public class ExpandingEntryCardView extends CardView {
         if (entry.getIcon() != null) {
             icon.setImageDrawable(entry.getIcon());
         }
+
+        final TextView home = (TextView) view.findViewById(R.id.home);
         final TextView header = (TextView) view.findViewById(R.id.header);
-        if (!TextUtils.isEmpty(entry.getHeader())) {
-            header.setText(entry.getHeader());
+        String num = entry.getHeader();
+        if (!TextUtils.isEmpty(num)) {
+            header.setText(num);
+            home.setText(GeoUtil.getGeocodedLocationFor(getContext(), num));
         } else {
             header.setVisibility(View.GONE);
         }
@@ -783,7 +885,30 @@ public class ExpandingEntryCardView extends CardView {
             alternateIcon.setContentDescription(entry.getAlternateContentDescription());
         }
 
-        if (entry.getThirdIcon() != null && entry.getThirdAction() != Entry.ACTION_NONE) {
+        boolean showVTicon = false;
+        if (mEnablePresence) {
+            if (mEnable == CallUtil.ENABLE_VIDEO_CALLING) {
+                showVTicon = ContactDisplayUtils.getVTCapability(entry.getHeader());
+                if(!mHaveFetched){
+                    new Thread(new Runnable(){
+                        public void run(){
+                            if (null != entry.getHeader()) {
+                                boolean oldVT = ContactDisplayUtils.getVTCapability(
+                                            entry.getHeader());
+                                boolean newVT = ContactDisplayUtils.startAvailabilityFetch(
+                                            entry.getHeader());
+                                if (oldVT != newVT) {
+                                    mHaveFetched = true;
+                                    mHandler.sendEmptyMessage(PRESENCE_AVAILABILITY_FETCH);
+                                }
+                            }
+                        }
+                    }).start();
+                }
+            }
+        }
+        if (entry.getThirdIcon() != null && entry.getThirdAction() != Entry.ACTION_NONE
+                && (mEnablePresence ? showVTicon : true/*This true is used for the keep AOSP*/)) {
             thirdIcon.setImageDrawable(entry.getThirdIcon());
             if (entry.getThirdAction() == Entry.ACTION_INTENT) {
                 thirdIcon.setOnClickListener(mOnClickListener);
